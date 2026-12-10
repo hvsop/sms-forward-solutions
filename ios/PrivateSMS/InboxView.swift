@@ -9,6 +9,7 @@ struct InboxView: View {
     @ViewState<Bool> private var showSettings = false
     @ViewState<String> private var search = ""
     @ViewState<Bool> private var showDemo = false
+    @ViewState<Bool> private var showConnect = false
 
     private var filtered: [SMSMessage] {
         if search.isEmpty { return model.messages }
@@ -34,9 +35,9 @@ struct InboxView: View {
                             ContentUnavailableView {
                                 Label("你的私人收件箱", systemImage: "tray.and.arrow.down.fill")
                             } description: {
-                                Text("查看配对发送端新收到的短信。需要兼容的发送端手机、配套客户端，以及自己或可信管理员提供的服务地址和个人读取令牌。请先查看兼容性与配对指南。")
+                                Text("查看配对发送端新收到的短信。需要兼容的发送端手机和配套客户端。使用自己或可信管理员提供的私人连接二维码，即可连接收件箱。")
                             } actions: {
-                                Button("连接短信服务") { showSettings = true }.buttonStyle(.borderedProminent).tint(.teal)
+                                Button("连接收件箱") { showConnect = true }.buttonStyle(.borderedProminent).tint(.teal)
                                 Button("先看看演示") { showDemo = true }
                                 Link("兼容性、账户与配对指南", destination: AppConfiguration.helpURL)
                                 if AppConfiguration.appleLoginEndpoint != nil {
@@ -45,6 +46,15 @@ struct InboxView: View {
                             }
                         } else {
                             List {
+                                if !model.notificationsReady || model.profile?.androidPaired != true {
+                                    Section("继续完成设置") {
+                                        NavigationLink { SetupGuideView(model: model) } label: {
+                                            Label("通知 → 发送端配对", systemImage: "list.number")
+                                        }
+                                        Text(model.notificationsReady ? "通知已就绪，继续确认发送端配对并开启转发。" : "先允许本机通知，再配对发送端；已配对用户也可继续检查通知。")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
                                 Section {
                                     HStack(alignment: .top, spacing: 12) {
                                         Image(systemName: "lock.shield").foregroundStyle(.teal).font(.title2)
@@ -88,6 +98,7 @@ struct InboxView: View {
                             if model.hasConnection { Button("锁定", systemImage: "lock") { model.lock() } }
                         }
                     }
+                    .navigationDestination(isPresented: $showConnect) { ConnectionImportView(model: model) }
                     .navigationDestination(for: MessageRoute.self) { route in MessageDetail(message: route.message, model: model) }
                 }
                 .sheet(isPresented: $showSettings) { SettingsView(model: model) }
@@ -95,7 +106,7 @@ struct InboxView: View {
             }
         }
         .tint(.teal)
-        .onChange(of: model.isUnlocked) { _, unlocked in if !unlocked { showSettings = false; search = "" } }
+        .onChange(of: model.isUnlocked) { _, unlocked in if !unlocked { showSettings = false; showConnect = false; search = "" } }
     }
 
     private var pushSummary: String {
@@ -185,6 +196,8 @@ private struct SettingsView: View {
     @ViewState<String> private var token = ""
     @ViewState<Bool> private var confirmClearMessages = false
     @ViewState<Bool> private var confirmLogout = false
+    @ViewState<Bool> private var confirmDisconnect = false
+    @ViewState<Bool> private var showGuide = false
 
     var body: some View {
         NavigationStack {
@@ -193,21 +206,33 @@ private struct SettingsView: View {
                     Section { NavigationLink("通过 Apple 登录／开通") { AppleAccountView(model: model) } }
                 }
                 Section {
-                    TextField("https://你的服务地址", text: $endpoint)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    SecureField("读取令牌 READ_TOKEN", text: $token)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button(model.isConnecting ? "正在连接…" : "验证并保存") {
-                        Task {
-                            if await model.connect(endpoint: endpoint, token: token) { token = ""; dismiss() }
-                        }
-                    }.disabled(model.isConnecting || endpoint.isEmpty || token.isEmpty)
+                    NavigationLink(model.hasConnection ? "使用连接码切换收件箱" : "扫描或粘贴私人连接码") { ConnectionImportView(model: model) }
+                    DisclosureGroup("手动填写服务地址和令牌") {
+                        TextField("https://你的服务地址", text: $endpoint)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                        SecureField("读取令牌 READ_TOKEN", text: $token)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Text("点击验证即同意将读取令牌发送给上方服务。请确认地址属于你信任的服务。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button(model.isConnecting ? "正在连接…" : "验证并保存") {
+                            Task {
+                                if await model.connect(endpoint: endpoint, token: token) { token = ""; showGuide = true }
+                            }
+                        }.disabled(model.isConnecting || model.isDisconnecting || endpoint.isEmpty || token.isEmpty)
+                    }
                 } header: { Text("连接服务") } footer: {
-                    Text("向可信服务管理员获取个人读取令牌，或按帮助文档自行部署。令牌是账户凭据，请妥善保存；它不同于设备配对码。保存在本机钥匙串，不同步到 iCloud。修改连接时请重新填写。")
+                    Text("私人连接码由可信管理员或旧接收端提供，包含个人读取令牌。令牌不同于发送端配对码；保存在本机钥匙串，不同步到 iCloud。")
                 }
                 if let error = model.error { Section { Text(error).foregroundStyle(.orange).font(.footnote) } }
                 if model.hasConnection {
-                    Section("设备") { NavigationLink("发送端设备与配对") { SenderDevicesView(model: model) } }
+                    SetupStepsSection(model: model)
+                    Section("换机与本机连接") {
+                        NavigationLink("显示换机连接信息") { ConnectionTransferView(model: model) }
+                        Button(model.isDisconnecting ? "正在断开…" : "仅断开本机", role: .destructive) { confirmDisconnect = true }
+                            .disabled(model.isDisconnecting || model.isConnecting)
+                        Text("仅移除本机连接并尝试解除本机推送。保留账户、短信及发送端配对，不会让已分享的读取令牌失效。换机后请在旧设备执行此操作。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     Section("通知") {
                         Text(model.notificationStatus).font(.subheadline)
                         Button("开启／重新注册通知") { Task { await model.registerNotifications(requestPermission: true) } }
@@ -253,9 +278,13 @@ private struct SettingsView: View {
             }
             .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .navigationDestination(isPresented: $showGuide) { SetupGuideView(model: model) }
             .onAppear { if !model.endpoint.isEmpty { endpoint = model.endpoint } }
             .onDisappear { token = "" }
             .onChange(of: model.hasConnection) { _, connected in if !connected { dismiss() } }
+            .confirmationDialog("仅断开这台接收设备？", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+                Button("仅断开本机", role: .destructive) { Task { await model.disconnectThisDevice() } }
+            } message: { Text("不注销账户、不解除发送端配对。若当前离线，仍会清除本机连接；服务端通知解绑可能失败，需在新设备注册通知来替换。") }
             .confirmationDialog("退出当前设备？", isPresented: $confirmLogout, titleVisibility: .visible) {
                 Button("退出登录", role: .destructive) { Task { await model.logout() } }
             } message: { Text("保留短信和设备配对，暂停此设备的推送。使用同一个 Apple 账户可重新登录。") }

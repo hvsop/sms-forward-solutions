@@ -42,6 +42,7 @@ class MainActivity : Activity() {
         draft.code = savedInstanceState?.getString("pairing_draft").orEmpty()
         draft.consent = savedInstanceState?.getBoolean("pairing_consent") ?: false
         draft.endpoint = savedInstanceState?.getString("server_draft") ?: ServerEndpoint.DEFAULT
+        draft.manualExpanded = savedInstanceState?.getBoolean("manual_pairing") ?: false
         screens = Screens(this, ScreenActions(::pair, ::toggle, ::requestSms, ::backgroundHelp, ::tools, ::privacy, ::disconnect, ::confirmReset, ::scan))
         scroll = ScrollView(this).apply { setBackgroundColor(Color.rgb(245, 247, 251)); isFillViewport = true }
         scroll.setOnApplyWindowInsetsListener { view, insets ->
@@ -73,6 +74,7 @@ class MainActivity : Activity() {
         outState.putString("pairing_draft", draft.code)
         outState.putString("server_draft", draft.endpoint)
         outState.putBoolean("pairing_consent", draft.consent)
+        outState.putBoolean("manual_pairing", draft.manualExpanded)
         super.onSaveInstanceState(outState)
     }
     private fun render() {
@@ -130,7 +132,7 @@ class MainActivity : Activity() {
         if (busy != null || binding != null) return
         IntentIntegrator(this).setCaptureActivity(PairingScanActivity::class.java)
             .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
-            .setPrompt("扫描 iPhone 上的 private-sms 配对二维码")
+            .setPrompt("扫描接收端的 private-sms 配对二维码")
             .setBeepEnabled(false).setBarcodeImageEnabled(false).setOrientationLocked(true)
             .initiateScan()
     }
@@ -139,10 +141,12 @@ class MainActivity : Activity() {
         val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
         if (result == null) { super.onActivityResult(requestCode, resultCode, data); return }
         val raw = result.contents ?: return
-        val code = PairingPayload.parse(raw)
-        if (code == null) { message("这不是有效的 private-sms 配对二维码，请从 iPhone 的安卓设备页面重新生成。"); return }
-        draft.code = code; draft.consent = false; render()
-        message("配对码已填入。请阅读并同意短信上传说明，再点“配对这台手机”。")
+        if (busy != null || binding != null) return
+        val payload = PairingPayload.parse(raw)
+        if (payload == null) { message("这不是有效的 private-sms 配对二维码。请从接收端的“设置 → 发送端设备与配对”重新生成。"); return }
+        draft.fillFromScan(payload); render()
+        message(if (payload.endpoint == null) "已填入配对码。旧版二维码没有服务地址，请核对与接收端一致的地址，再确认并配对。" else
+            "服务地址和配对码已填入，尚未连接。请核对服务地址，阅读并同意短信上传说明，再点“确认并配对这台手机”。")
     }
     private fun pair(code: String) = operation("正在安全连接…") {
         val endpoint = ServerEndpoint.normalize(draft.endpoint)
@@ -160,7 +164,7 @@ class MainActivity : Activity() {
             Vault(this).save(next)
         }
         runOnUiThread { draft.code = ""; draft.consent = false }
-        "配对成功。允许短信权限后，打开“短信转发”开关即可开始。"
+        "配对成功，转发仍为关闭。接下来：\n1. 允许接收短信。\n2. 手动开启“短信转发”。\n3. 按“后台运行设置”允许锁屏转发。\n\n本机无需开启通知权限。请最后再接收一条真实 SMS 验证。"
     }
     private fun toggle(checked: Boolean) {
         if (checked && !state.smsAllowed) { render(); requestSms(); return }
@@ -188,7 +192,7 @@ class MainActivity : Activity() {
     }
     private fun backgroundHelp() {
         AlertDialog.Builder(this).setTitle("允许后台运行")
-            .setMessage("三星手机建议完成以下设置：\n\n1. 应用信息 → 电池 → 不受限制。\n2. 后台使用限制 → 从不自动休眠的应用，加入 private-sms-client。\n\n系统版本不同，名称可能略有差异。关机、强行停止应用或重启后尚未首次解锁时，转发可能暂停。")
+            .setMessage("请在系统应用信息中允许后台活动、后台数据，并关闭对此 App 的省电限制；如有自动启动选项，也请允许。\n\n三星：电池设为“不受限制”，并从休眠/深度休眠列表移除。其他手机按系统提示检查对应设置。\n\n本机不需要通知权限。关机、强行停止或重启后未首次解锁时，转发可能暂停。")
             .setNegativeButton("关闭", null).setNeutralButton("应用设置") { _, _ -> appSettings() }
             .setPositiveButton("电池设置") { _, _ ->
                 try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (_: Exception) { appSettings() }
@@ -197,7 +201,7 @@ class MainActivity : Activity() {
     private fun tools() {
         val current = binding
         if (current == null) {
-            message("需要能够接收短信的安卓手机，以及你自己或可信管理员提供的兼容服务；安装 App 不会自动开通公共账户。\n\n先在 iPhone 的 private-sms-server 连接服务，再打开“设置 → 安卓设备与配对 → 添加安卓手机”，生成配对码或二维码。配对码有效期为 10 分钟，只能使用一次。\n\n服务器地址必须与 iPhone 一致。当前默认地址为 ${ServerEndpoint.DEFAULT}，可按管理员提供的信息修改。")
+            message("需要能够接收短信的安卓手机，以及你自己或可信管理员提供的兼容服务；安装 App 不会自动开通公共账户。\n\n先在 iPhone 的 private-sms-server 连接服务，再打开“设置 → 发送端设备与配对 → 添加发送端手机”，生成配对码或二维码。配对码有效期为 10 分钟，只能使用一次。\n\n扫描新版二维码即可填入服务地址和配对码；旧版二维码只含配对码，需要核对服务器地址与接收端一致。扫描后请确认信息并同意上传，再点配对。")
             return
         }
         AlertDialog.Builder(this).setTitle("连接检查与测试")
@@ -232,13 +236,13 @@ class MainActivity : Activity() {
     }
     private fun sendTest(current: Binding) {
         AlertDialog.Builder(this).setTitle("发送测试消息")
-            .setMessage("向已配对的收件箱上传一条虚构消息，可能触发接收端提醒。不会通过 SIM 卡发送短信，也不产生短信费用。")
+            .setMessage("向已配对的收件箱上传一条虚构消息，用于检查网络和接收端提醒。它不会验证短信权限、转发开关或锁屏后台接收，不能代替真实 SMS 测试。不会通过 SIM 卡发送短信，也不产生短信费用。")
             .setNegativeButton("取消", null).setPositiveButton("发送") { _, _ -> operation("正在发送测试消息…") {
                 val body = JSONObject().put("sender", "安卓转发端测试")
                     .put("content", "这是一条 private-sms-client 测试消息，用于验证手机到收件箱的连接。")
                     .put("sim", "测试").put("source_time", java.time.Instant.now().toString()).toString()
                 check(Api.request("/v1/ingest", "POST", current.token, body, java.util.UUID.randomUUID().toString(), endpoint = current.endpoint).optBoolean("ok"))
-                "服务器已接收测试消息。请到接收端查看；它不计入真实短信上传数量。"
+                "服务器已接收测试消息。请到接收端查看提醒，再让这台手机接收一条新的真实 SMS 验证自动转发。测试消息不计入真实短信上传数量。"
             } }.show()
     }
     private fun privacy() {

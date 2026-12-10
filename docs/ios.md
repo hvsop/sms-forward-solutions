@@ -29,6 +29,8 @@ xcodebuild -project ios/PrivateSMS.xcodeproj -scheme PrivateSMS \
 mkdir -p bin
 swiftc ios/PrivateSMS/Models.swift ios/Tests/ReadStateTests/main.swift -o bin/read-state-tests
 ./bin/read-state-tests
+swiftc ios/PrivateSMS/SetupPayload.swift ios/Tests/SetupPayloadTests/main.swift -o bin/setup-payload-tests
+./bin/setup-payload-tests
 ```
 
 模拟器/未签名构建不证明 APNs 真机可用。真实设备运行需要正确签名与通知权限。
@@ -40,7 +42,7 @@ swiftc ios/PrivateSMS/Models.swift ios/Tests/ReadStateTests/main.swift -o bin/re
 3. Xcode 选择 Any iOS Device → Product → Archive → Distribute App → App Store Connect → Upload，使用 Release。
 4. 等待 Apple 处理。按实际使用情况填写加密/出口合规、隐私和审核信息；当前 iOS 客户端调用 Apple 系统 HTTPS、钥匙串和设备认证，未内置自定义加密算法，但发布者应自行核对其修改后的实现。
 5. 添加内部测试员；外部测试可能需要 Beta 审核，提供独立测试账户和测试说明，不提供真实短信账户。
-6. 用户通过 TestFlight 安装后，在 App 中使用自己的服务器地址及读取令牌，再注册通知和配对安卓。源码开源不等于他人自动获得你的 TestFlight 资格。
+6. 用户通过 TestFlight 安装后，按 [扫码连接与换机](pairing-quickstart.md) 导入自己的私人连接信息，再按引导开启通知和配对发送端；手动填写地址及令牌仍可用。源码开源不等于他人自动获得你的 TestFlight 资格。
 
 | 构建 | APNs 环境 |
 | --- | --- |
@@ -51,6 +53,6 @@ swiftc ios/PrivateSMS/Models.swift ios/Tests/ReadStateTests/main.swift -o bin/re
 
 ## App Store 正式版准备
 
-当前源代码版本为 1.2（9）。正式版提供读取令牌连接、可选 Apple 登录配置、隐私/帮助入口，以及无网络的虚构短信演示。PrivacyInfo.xcprivacy 声明短信、账户标识和推送设备标识用于 App 功能，不用于追踪；App Store Connect 隐私标签仍需按实际发行版及服务配置单独填写。
+当前分支为 1.3（11）配对简化候选版，尚未正式发布。正式版提供读取令牌连接、可选 Apple 登录配置、隐私/帮助入口，以及无网络的虚构短信演示。PrivacyInfo.xcprivacy 声明短信、账户标识和推送设备标识用于 App 功能，不用于追踪；App Store Connect 隐私标签仍需按实际发行版及服务配置单独填写。
 
 正式上架材料和检查点见 [App Store 发布](app-store.md)。发布者不能把模拟器构建成功或演示模式截图当作 APNs 真机验收。

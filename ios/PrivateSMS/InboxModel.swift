@@ -22,6 +22,12 @@ final class InboxModel: ObservableObject {
     @Published var isClearingMessages = false
     @Published var error: String?
     @Published var notificationStatus = "尚未注册"
+    @Published var notificationsReady = false
+    @Published var isDisconnecting = false
+    private var notificationUploadTask: Task<Void, Never>?
+    private var connectionSwitchID: UUID?
+    private var connectingID: UUID?
+    private var lastUploadedDeviceToken: String?
     @Published var hasConnection = false
     @Published var usesAppleLogin = false
     @Published var nextBefore = ""
@@ -42,6 +48,9 @@ final class InboxModel: ObservableObject {
         epoch = UUID()
         loadID = nil
         isLoading = false
+        isConnecting = false
+        connectingID = nil; connectionSwitchID = nil
+        notificationsReady = false
         isClearingMessages = false
         isUnlocked = false
         messages = []
@@ -95,20 +104,31 @@ final class InboxModel: ObservableObject {
     }
 
     func connect(endpoint: String, token: String) async -> Bool {
-        await connect(Connection(endpoint: endpoint.trimmingCharacters(in: .whitespacesAndNewlines), token: token.trimmingCharacters(in: .whitespacesAndNewlines)))
+        do {
+            let origin = try SetupPayload.normalizeEndpoint(endpoint.trimmingCharacters(in: .whitespacesAndNewlines))
+            return await connect(Connection(endpoint: origin, token: token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()))
+        } catch { self.error = ClientError.invalidConnection.localizedDescription; return false }
     }
 
     private func connect(_ connection: Connection) async -> Bool {
-        guard isUnlocked, !isConnecting else { return false }
-        isConnecting = true
-        defer { isConnecting = false }
+        guard isUnlocked, !isConnecting, !isDisconnecting else { return false }
+        let operation = UUID()
+        connectingID = operation; isConnecting = true
         let attempt = epoch
+        defer {
+            if connectingID == operation { connectingID = nil; isConnecting = false }
+            if connectionSwitchID == operation { connectionSwitchID = nil }
+        }
         do {
             let candidate = try APIClient(connection: connection)
             let health = try await candidate.status()
             guard attempt == epoch, isUnlocked else { return false }
-            if let old = client, old.connection != connection, let device = AppDelegate.latestToken {
-                do { try await old.unregister(token: device) }
+            // Prevent old-account PUTs from completing after its DELETE and rebinding this device.
+            connectionSwitchID = operation
+            await notificationUploadTask?.value
+            guard attempt == epoch, isUnlocked else { return false }
+            if let old = client, old.connection != connection, let device = lastUploadedDeviceToken ?? AppDelegate.latestToken {
+                do { try await unregisterDevice(old, token: device) }
                 catch ClientError.response(401) { /* Old account was already revoked. */ }
                 guard attempt == epoch, isUnlocked else { return false }
             }
@@ -119,11 +139,15 @@ final class InboxModel: ObservableObject {
             self.endpoint = connection.endpoint
             usesAppleLogin = connection.appleUser != nil
             hasConnection = true
+            notificationsReady = false
+            profile = nil; pairingCode = nil
             status = health
             messages = []; nextBefore = ""; error = nil
             unreadState = UnreadState(); unreadCount = 0; readingIDs = []
+            connectionSwitchID = nil
             await refresh()
-            await registerNotifications(requestPermission: true)
+            // Permission is an explicit step in the setup guide; existing grants still register.
+            await registerNotifications(requestPermission: false)
             return true
         } catch {
             if attempt == epoch { self.error = Self.safeDescription(error) }
@@ -250,7 +274,7 @@ final class InboxModel: ObservableObject {
     }
 
     func registerNotifications(requestPermission: Bool) async {
-        guard isUnlocked, hasConnection else { return }
+        guard isUnlocked, hasConnection, !isDisconnecting, connectionSwitchID == nil else { return }
         let attempt = epoch
         let center = UNUserNotificationCenter.current()
         do {
@@ -260,39 +284,105 @@ final class InboxModel: ObservableObject {
                 _ = try await center.requestAuthorization(options: [.alert, .sound, .badge])
             }
             let settings = await center.notificationSettings()
-            guard isUnlocked, epoch == attempt else { return }
+            guard isUnlocked, epoch == attempt, !isDisconnecting, connectionSwitchID == nil else { return }
             switch settings.authorizationStatus {
             case .authorized, .provisional, .ephemeral:
                 notificationStatus = "已允许通知，正在注册"
                 UIApplication.shared.registerForRemoteNotifications()
                 if let token = AppDelegate.latestToken { await uploadDevice(token) }
-            case .denied: notificationStatus = "通知被关闭，请在系统设置中开启"
-            default: notificationStatus = "尚未允许通知"
+            case .denied: notificationsReady = false; notificationStatus = "通知被关闭，请在系统设置中开启"
+            default: notificationsReady = false; notificationStatus = "尚未允许通知"
             }
         } catch { if epoch == attempt { notificationStatus = "无法申请通知权限，请重试" } }
     }
 
     func uploadDevice(_ token: String) async {
-        guard isUnlocked, let client else { return }
+        guard isUnlocked, !isDisconnecting, connectionSwitchID == nil, let current = client else { return }
         let attempt = epoch
-        do {
-            try await client.register(token: token)
-            let current = try await client.status()
-            guard epoch == attempt, isUnlocked else { return }
-            status = current
-            updateUnread(count: current.badge, revision: current.revision)
-            notificationStatus = current.apnsConfigured ? "设备已注册" : "设备已注册，服务端尚未配置 APNs"
-        } catch { if epoch == attempt, isUnlocked { notificationStatus = Self.safeDescription(error) } }
+        let previous = notificationUploadTask
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, self.isUnlocked, !self.isDisconnecting, self.connectionSwitchID == nil, self.epoch == attempt else { return }
+            do {
+                try await current.register(token: token)
+                self.lastUploadedDeviceToken = token
+                let currentStatus = try await current.status()
+                guard self.epoch == attempt, self.isUnlocked else { return }
+                self.status = currentStatus
+                self.updateUnread(count: currentStatus.badge, revision: currentStatus.revision)
+                let settings = await UNUserNotificationCenter.current().notificationSettings()
+                guard self.epoch == attempt, self.isUnlocked else { return }
+                let alerts = settings.authorizationStatus == .authorized && settings.alertSetting == .enabled && settings.lockScreenSetting == .enabled
+                self.notificationsReady = alerts && currentStatus.apnsConfigured && currentStatus.deviceRegistered
+                if !currentStatus.apnsConfigured { self.notificationStatus = "设备已注册，服务端尚未配置 APNs" }
+                else if settings.authorizationStatus == .provisional { self.notificationStatus = "当前仅允许静默通知，请在系统设置中开启提醒" }
+                else if !alerts { self.notificationStatus = "设备已注册，但本机提醒或锁屏通知未开启，请检查系统设置" }
+                else { self.notificationStatus = "设备已注册，锁屏提醒已允许" }
+            } catch {
+                if self.epoch == attempt, self.isUnlocked {
+                    self.notificationsReady = false
+                    self.notificationStatus = Self.safeDescription(error)
+                }
+            }
+        }
+        notificationUploadTask = task
+        await task.value
+    }
+
+    private func unregisterDevice(_ client: APIClient, token: String) async throws {
+        // Keep DELETEs on the same queue as PUTs, including across a lock/unlock.
+        // A resumed registration cannot overtake an old account's in-flight removal.
+        let previous = notificationUploadTask
+        let removal = Task { @MainActor in
+            await previous?.value
+            try await client.unregister(token: token)
+        }
+        notificationUploadTask = Task { _ = try? await removal.value }
+        try await removal.value
+    }
+
+    // The data is created only after an explicit local reveal confirmation.
+    func connectionTransferPayload() throws -> String {
+        guard isUnlocked, let connection = client?.connection else { throw ClientError.keychain }
+        return try SetupPayload.connection(endpoint: connection.endpoint, readToken: connection.token)
+    }
+
+    func disconnectThisDevice() async {
+        guard isUnlocked, !isDisconnecting, !isConnecting, let current = client else { return }
+        // The local credential is removed before the first suspension, so backgrounding
+        // cannot cancel the confirmed disconnect and silently restore it on unlock.
+        do { try Keychain.delete() }
+        catch { self.error = Self.safeDescription(error); return }
+        isDisconnecting = true
+        defer { isDisconnecting = false }
+        let pending = notificationUploadTask
+        lock(); hasConnection = false; isUnlocked = true
+        notificationStatus = "尚未注册"; error = nil
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        enqueueBadge(0)
+        // No new registration or connection is admitted until old PUTs and this DELETE finish.
+        await pending?.value
+        var unregisterFailed = false
+        if let token = lastUploadedDeviceToken ?? AppDelegate.latestToken {
+            do { try await unregisterDevice(current, token: token) }
+            catch { unregisterFailed = true }
+        }
+        lastUploadedDeviceToken = nil
+        if !hasConnection && unregisterFailed {
+            error = "本机连接已移除。服务端通知解绑未确认；在新接收端注册通知可替换原推送设备。"
+        }
     }
 
     func signInWithApple(_ credential: ASAuthorizationAppleIDCredential, challenge: AppleChallenge, invite: String, linking: Bool) async -> Bool {
-        guard isUnlocked, !isConnecting, let identityData = credential.identityToken,
+        guard isUnlocked, !isConnecting, !isDisconnecting, let identityData = credential.identityToken,
               let codeData = credential.authorizationCode,
               let identity = String(data: identityData, encoding: .utf8),
               let code = String(data: codeData, encoding: .utf8),
               credential.state == challenge.challengeID else { error = "Apple 登录未完成，请重试。"; return false }
         let attempt = epoch
-        isConnecting = true
+        let operation = UUID()
+        connectingID = operation; isConnecting = true
+        defer { if connectingID == operation { connectingID = nil; isConnecting = false } }
         do {
             let api: APIClient
             if linking {
@@ -302,11 +392,10 @@ final class InboxModel: ObservableObject {
                 api = current
             } else { api = try APIClient.authClient() }
             let token = try await api.appleLogin(challenge: challenge, identity: identity, code: code, invite: invite, linking: linking)
-            guard epoch == attempt, isUnlocked else { isConnecting = false; return false }
-            isConnecting = false
+            guard epoch == attempt, isUnlocked, connectingID == operation else { return false }
+            connectingID = nil; isConnecting = false
             return await connect(Connection(endpoint: APIClient.serviceEndpoint, token: token, appleUser: credential.user))
         } catch {
-            isConnecting = false
             if epoch == attempt { self.error = Self.safeDescription(error) }
             return false
         }

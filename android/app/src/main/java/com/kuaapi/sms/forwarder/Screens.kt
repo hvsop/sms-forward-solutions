@@ -46,7 +46,18 @@ internal data class HomeState(
     }
 }
 
-internal class PairingDraft(var code: String = "", var consent: Boolean = false, var endpoint: String = ServerEndpoint.DEFAULT)
+internal class PairingDraft(
+    var code: String = "", var consent: Boolean = false, var endpoint: String = ServerEndpoint.DEFAULT,
+    var manualExpanded: Boolean = false
+) {
+    fun fillFromScan(payload: PairingPayload.Decoded) {
+        code = payload.code
+        payload.endpoint?.let { endpoint = it }
+        consent = false
+        // Legacy QR codes have no server address, so it must be checked manually.
+        manualExpanded = payload.endpoint == null
+    }
+}
 internal data class ScreenActions(
     val pair: (String) -> Unit,
     val toggle: (Boolean) -> Unit,
@@ -125,13 +136,25 @@ internal class Screens(private val context: Context, private val actions: Screen
         return root
     }
     private fun pairing(root: LinearLayout, draft: PairingDraft, busy: String?) {
-        root.addView(text("短信，随身可见。", 29f, bold = true)); space(root, 10)
-        root.addView(text("连接备用手机，把新短信同步到你的收件箱。", color = muted))
+        root.addView(text("扫码连接你的收件箱", 28f, bold = true)); space(root, 10)
+        root.addView(text("先在接收端连接账户，再打开“设置 → 发送端设备与配对”生成二维码。", color = muted))
         val card = card(root)
-        card.addView(text("连接这台手机", 20f, bold = true)); space(card, 10)
-        card.addView(text("在 iPhone 的“设置 → 安卓设备与配对”中生成配对码，有效期 10 分钟。", 14f, muted))
-        space(card, 14)
-        card.addView(text("服务器地址", 13f, muted))
+        button(card, "扫描接收端配对二维码", filled = true, enabled = busy == null, action = actions.scan).tag = "scan_pairing"
+        space(card, 12)
+        card.addView(text("新版二维码会填入服务地址和配对码。扫描只填表，确认前不会连接服务器。", 13f, muted))
+        val summary = text("", 14f, ink)
+        space(card, 16); card.addView(summary)
+        val manual = column()
+        val manualToggle = button(card, if (draft.manualExpanded) "收起手动输入" else "手动输入或修改", enabled = busy == null, action = {}).apply { tag = "manual_pairing" }
+        manualToggle.setOnClickListener {
+            draft.manualExpanded = !draft.manualExpanded
+            manual.visibility = if (draft.manualExpanded) View.VISIBLE else View.GONE
+            manualToggle.text = if (draft.manualExpanded) "收起手动输入" else "手动输入或修改"
+        }
+        card.addView(manual)
+        manual.visibility = if (draft.manualExpanded) View.VISIBLE else View.GONE
+        space(manual, 14)
+        manual.addView(text("服务器地址", 13f, muted))
         val server = EditText(context).apply {
             tag = "server_endpoint"
             contentDescription = "服务器地址"; hint = "https://sms.example.com"
@@ -139,10 +162,9 @@ internal class Screens(private val context: Context, private val actions: Screen
             isSingleLine = true; textSize = 14f; setText(draft.endpoint); isEnabled = busy == null
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         }
-        card.addView(server, LinearLayout.LayoutParams(-1, -2))
-        card.addView(text("与 iPhone 连接的服务器保持一致。切换服务器需要重新配对。", 12f, muted))
-        button(card, "扫描 iPhone 配对码", enabled = busy == null, action = actions.scan)
-        space(card, 18)
+        manual.addView(server, LinearLayout.LayoutParams(-1, -2))
+        manual.addView(text("与接收端使用同一个服务地址。旧版二维码不含地址，需要在此核对。", 12f, muted))
+        space(manual, 18)
         val input = EditText(context).apply {
             id = R.id.pairing_code
             hint = "XXXX-XXXX-XXXX-XXXX"; textSize = 17f; typeface = Typeface.MONOSPACE
@@ -151,42 +173,58 @@ internal class Screens(private val context: Context, private val actions: Screen
             setPadding(dp(12), dp(14), dp(12), dp(14)); background = shape(surface, 12, line)
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
             contentDescription = "配对码"; setText(draft.code); setSelection(text.length); isEnabled = busy == null
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { draft.code = s.toString(); error = null }
-                override fun afterTextChanged(s: Editable?) = Unit
-            })
         }
-        card.addView(input, LinearLayout.LayoutParams(-1, -2)); space(card, 8)
-        card.addView(text("16 位字符，横线和空格可以省略。", 12f, muted)); space(card, 20)
-        val uploadNotice = text("开启转发后，所有 SIM 卡的新 SMS（可能含验证码）会上传到 ${draft.endpoint}，供已配对的接收端查看。服务器运营者可解密短信；当前不是端到端加密。", 13f, muted)
-        card.addView(uploadNotice)
+        manual.addView(input, LinearLayout.LayoutParams(-1, -2)); space(manual, 8)
+        manual.addView(text("16 位字符，横线和空格可以省略。不要填接收端的读取令牌。", 12f, muted))
+        val confirmation = column()
+        card.addView(confirmation); space(confirmation, 20)
+        val uploadNotice = text("", 13f, muted)
+        confirmation.addView(uploadNotice)
         val consent = CheckBox(context).apply {
-            id = R.id.pairing_consent; text = "我已了解并同意短信上传"; textSize = 13f; setTextColor(ink)
+            id = R.id.pairing_consent; text = "我确认服务地址，并同意短信上传"; textSize = 13f; setTextColor(ink)
             minHeight = dp(48); isChecked = draft.consent; isEnabled = busy == null
             setOnCheckedChangeListener { _, checked -> draft.consent = checked; error = null }
         }
-        card.addView(consent)
+        confirmation.addView(consent)
+        fun updateSummary() {
+            summary.text = if (draft.code.isBlank()) "还没有配对信息，请先扫码或展开手动输入。" else
+                "确认连接\n${draft.endpoint}\n配对码：${MessageIdentity.normalizeCode(draft.code).chunked(4).joinToString("-")}"
+            uploadNotice.text = "开启转发后，所有 SIM 卡的新 SMS（可能含验证码）会上传到 ${draft.endpoint}，供已配对的接收端查看。服务器运营者可解密短信；当前不是端到端加密。"
+            confirmation.visibility = if (draft.code.isBlank()) View.GONE else View.VISIBLE
+        }
+        fun expandManual() {
+            draft.manualExpanded = true; manual.visibility = View.VISIBLE; manualToggle.text = "收起手动输入"
+        }
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                draft.code = s.toString(); input.error = null
+                consent.isChecked = false; draft.consent = false
+                updateSummary()
+            }
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
         server.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 draft.endpoint = s.toString(); server.error = null
                 consent.isChecked = false; draft.consent = false
-                uploadNotice.text = "开启转发后，所有 SIM 卡的新 SMS（可能含验证码）会上传到 ${draft.endpoint}，供已配对的接收端查看。服务器运营者可解密短信；当前不是端到端加密。"
+                updateSummary()
             }
             override fun afterTextChanged(s: Editable?) = Unit
         })
-        button(card, if (busy == null) "配对这台手机" else "正在连接…", filled = true, enabled = busy == null) {
+        button(confirmation, if (busy == null) "确认并配对这台手机" else "正在连接…", filled = true, enabled = busy == null) {
             val normalized = MessageIdentity.normalizeCode(input.text.toString())
             when {
-                runCatching { ServerEndpoint.normalize(draft.endpoint) }.isFailure -> { server.error = "请输入 HTTPS 服务地址，不含路径、参数或密码"; server.requestFocus() }
-                !MessageIdentity.validCode(normalized) -> { input.error = "请输入完整的 16 位配对码（字母或数字 2–7）"; input.requestFocus() }
-                !consent.isChecked -> { consent.error = "请先同意短信上传说明"; consent.requestFocus() }
+                runCatching { ServerEndpoint.normalize(draft.endpoint) }.isFailure -> { expandManual(); server.error = "请输入 HTTPS 服务地址，不含路径、参数或密码"; server.requestFocus() }
+                !MessageIdentity.validCode(normalized) -> { expandManual(); input.error = "请输入完整的 16 位配对码（字母或数字 2–7）"; input.requestFocus() }
+                !consent.isChecked -> { consent.error = "请先确认服务地址并同意短信上传"; consent.requestFocus() }
                 else -> actions.pair(normalized)
             }
         }.id = R.id.pairing_submit
+        updateSummary()
         space(root, 18)
-        root.addView(text("配对后，由你决定何时开启转发。\n不读取历史短信，不发送短信。", 13f, muted))
+        root.addView(text("配对成功后：允许短信权限 → 手动开启转发 → 设置后台运行。\n不需要开启本机通知权限；不读取历史短信，也不发送运营商短信。", 13f, muted))
         link(root, "如何获取配对码？") { actions.tools() }
     }
     private fun home(root: LinearLayout, state: HomeState, busy: String?) {
@@ -211,7 +249,15 @@ internal class Screens(private val context: Context, private val actions: Screen
         })
         hero.addView(row); space(hero, 20)
         hero.addView(text(state.summary, 14f, muted))
-        if (!state.smsAllowed) button(hero, "允许接收短信", filled = true, enabled = busy == null, action = actions.permission)
+        space(hero, 14)
+        hero.addView(text("1. 短信权限：${if (state.smsAllowed) "已允许" else "尚未允许"}\n2. 转发开关：${if (state.enabled) "已开启" else "尚未开启"}\n3. 后台运行：${if (state.batteryExempt) "已获电池优化豁免，仍需核对厂商设置" else "需要检查省电与后台限制"}", 13f, muted))
+        when {
+            !state.smsAllowed -> button(hero, "第 1 步：允许接收短信", filled = true, enabled = busy == null, action = actions.permission)
+            !state.enabled && !state.authError -> button(hero, "第 2 步：开启短信转发", filled = true, enabled = busy == null) { actions.toggle(true) }
+            !state.batteryExempt -> button(hero, "第 3 步：设置后台运行", enabled = busy == null, action = actions.background)
+        }
+        space(hero, 10)
+        hero.addView(text("本机不需要通知权限。接收提醒需在接收端允许通知。", 12f, muted))
         val stats = card(root)
         stats.addView(text("同步概况", 17f, bold = true)); space(stats, 20)
         val numbers = LinearLayout(context)
