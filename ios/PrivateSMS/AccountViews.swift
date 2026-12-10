@@ -102,12 +102,20 @@ struct SenderDevicesView: View {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         if context.date < pairing.expiry {
                             VStack(spacing: 16) {
-                                if let qr = qrCode(pairing.code) {
+                                if let payload = try? SetupPayload.pairing(endpoint: model.endpoint, code: pairing.code), let qr = LocalQRCode.image(payload) {
                                     Image(uiImage: qr).interpolation(.none).resizable().scaledToFit()
                                         .frame(width: 220, height: 220).padding(12).background(.white)
                                         .accessibilityLabel("一次性配对二维码")
                                 }
                                 Text(pairing.code).font(.system(.headline, design: .monospaced))
+                                Text(model.endpoint).font(.system(.caption, design: .monospaced))
+                                Text("新版发送端扫码会同时填写服务地址。旧版可手动填写此地址和上方配对码。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Button("复制完整配对信息") {
+                                    if let payload = try? SetupPayload.pairing(endpoint: model.endpoint, code: pairing.code) {
+                                        UIPasteboard.general.setItems([["public.utf8-plain-text": payload]], options: [.localOnly: true, .expirationDate: pairing.expiry])
+                                    }
+                                }
                                 Text("剩余 \(max(0, Int(pairing.expiry.timeIntervalSince(context.date)))) 秒").font(.caption).foregroundStyle(.secondary)
                                 Button(copied ? "已复制配对码" : "复制配对码") {
                                     UIPasteboard.general.setItems([["public.utf8-plain-text": pairing.code]], options: [.localOnly: true, .expirationDate: pairing.expiry]); copied = true
@@ -143,12 +151,4 @@ struct SenderDevicesView: View {
         } message: { Text("原发送端会失去上传权限，服务器中的短信保留。以后可生成新码重新配对。") }
     }
 
-    private func qrCode(_ code: String) -> UIImage? {
-        let filter = CIFilter.qrCodeGenerator()
-        // The payload is a versioned local data format, never an arbitrary server URL.
-        filter.message = Data("private-sms:pair:v1:\(code)".utf8)
-        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)),
-              let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
-        return UIImage(cgImage: image)
-    }
 }

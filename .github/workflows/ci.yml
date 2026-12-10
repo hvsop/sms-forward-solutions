@@ -17,6 +17,7 @@ jobs:
           cache: false
       - run: go test -race ./...
       - run: go vet ./...
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '24'
@@ -63,6 +64,8 @@ jobs:
           mkdir -p bin
           swiftc ios/PrivateSMS/Models.swift ios/Tests/ReadStateTests/main.swift -o bin/read-state-tests
           ./bin/read-state-tests
+          swiftc ios/PrivateSMS/SetupPayload.swift ios/Tests/SetupPayloadTests/main.swift -o bin/setup-payload-tests
+          ./bin/setup-payload-tests
       - run: >-
           xcodebuild -project ios/PrivateSMS.xcodeproj -scheme PrivateSMS
           -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator'

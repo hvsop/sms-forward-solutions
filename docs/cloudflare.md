@@ -68,7 +68,7 @@ node scripts/admin.mjs probe
 node scripts/admin.mjs create-account --label owner --out invitations/owner.json
 ```
 
-输出文件包含个人 `read_token`，私下交给对应 iPhone 用户，不要放入下载目录或 Issue。每位朋友分别创建独立账户；此精简版没有 Apple 自助注册。换 iPhone 时，需要再次输入自己的读取令牌。这里说的是登录/账户恢复方式，不影响 Apple APNs 推送，也不是 Cloudflare 免费计划禁止实现 Apple 登录。iPhone 用读取令牌连接，然后生成一次性安卓配对码。
+输出文件包含个人 `read_token`，私下交给对应 iPhone 用户，不要放入下载目录或 Issue。每位朋友分别创建独立账户；此精简版没有 Apple 自助注册。新版可由管理员从该文件生成私人连接二维码，用户扫码连接；换接收端时可复用私人连接信息，见 [扫码连接与换机](pairing-quickstart.md)。旧版本仍需输入读取令牌。这里说的是登录/账户恢复方式，不影响 Apple APNs 推送，也不是 Cloudflare 免费计划禁止实现 Apple 登录。iPhone 用读取令牌连接，然后生成一次性安卓配对码。
 
 ## 6. 可选短域名
 

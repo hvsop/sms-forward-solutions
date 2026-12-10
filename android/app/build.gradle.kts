@@ -8,8 +8,8 @@ android {
         applicationId = "com.kuaapi.sms.forwarder"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.2.0"
+        versionCode = 8
+        versionName = "1.3.0"
         val endpoint = providers.gradleProperty("smsDefaultEndpoint").getOrElse("https://sms.example.com")
         require(endpoint.matches(Regex("https://[A-Za-z0-9.:-]+"))) { "smsDefaultEndpoint must be an HTTPS origin" }
         buildConfigField("String", "DEFAULT_ENDPOINT", "\"$endpoint\"")
